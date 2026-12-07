@@ -1,0 +1,26 @@
+# cargo-deny: licenses, advisories, bans and sources of dependencies.
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+ignore = [
+    # tokio-tar, through testcontainers: a dev-dependency only, used by the tests to start
+    # the official pgmq image; no fixed version yet
+    { id = "RUSTSEC-2025-0111", reason = "dev-only, through testcontainers; no fix released" },
+    # ctutils, through tokio-postgres's SCRAM authentication: fixed in 0.4.4, which needs Rust
+    # 1.87; this crate supports 1.85, and dependents on 1.87 or later resolve the fix themselves
+    { id = "RUSTSEC-2026-0385", reason = "fix needs Rust 1.87; MSRV is 1.85" },
+]
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

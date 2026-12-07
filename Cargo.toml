@@ -1,0 +1,44 @@
+[package]
+name = "reliable-command"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A command bus on PostgreSQL and pgmq: FIFO order per group, retries with backoff, a troubleshooting queue for operators, and versioned schema migrations"
+license = "MIT"
+repository = "https://github.com/FreeSideNomad/reliable-command"
+readme = "README.md"
+keywords = ["pgmq", "postgres", "queue", "command-bus", "fifo"]
+categories = ["database", "asynchronous"]
+exclude = [".github/", "deny.toml", "mutants.out*"]
+
+[package.metadata.docs.rs]
+all-features = true
+targets = ["x86_64-unknown-linux-gnu"]
+
+[features]
+# the `reliable-command` binary: schema status, migrate and SQL, and queue creation
+cli = ["tokio/rt-multi-thread"]
+
+[[bin]]
+name = "reliable-command"
+required-features = ["cli"]
+
+[dependencies]
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+tokio = { version = "1", features = ["sync", "time", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+testcontainers = "0.24"
+testcontainers-modules = { version = "0.12", features = ["postgres"] }
+
+[[test]]
+name = "cli"
+required-features = ["cli"]
+
+[[example]]
+name = "echo"

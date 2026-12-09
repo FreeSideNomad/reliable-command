@@ -1,5 +1,11 @@
 # reliable-command
 
+[![crates.io](https://img.shields.io/crates/v/reliable-command.svg)](https://crates.io/crates/reliable-command)
+[![docs.rs](https://img.shields.io/docsrs/reliable-command)](https://docs.rs/reliable-command)
+[![CI](https://github.com/FreeSideNomad/reliable-command/actions/workflows/ci.yml/badge.svg)](https://github.com/FreeSideNomad/reliable-command/actions/workflows/ci.yml)
+[![MSRV 1.85](https://img.shields.io/badge/MSRV-1.85-blue.svg)](Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A command bus on PostgreSQL and [pgmq](https://github.com/pgmq/pgmq) 1.13 or later, after
 the Java library [jrcmd](https://github.com/FreeSideNomad/jrcmd).
 

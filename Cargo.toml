@@ -1,11 +1,12 @@
 [package]
 name = "reliable-command"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "A command bus on PostgreSQL and pgmq: FIFO order per group, retries with backoff, a troubleshooting queue for operators, and versioned schema migrations"
 license = "MIT"
 repository = "https://github.com/FreeSideNomad/reliable-command"
+documentation = "https://docs.rs/reliable-command"
 readme = "README.md"
 keywords = ["pgmq", "postgres", "queue", "command-bus", "fifo"]
 categories = ["database", "asynchronous"]

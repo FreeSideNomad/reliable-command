@@ -2,8 +2,9 @@
 
 ## 0.1.1
 
-Package metadata only: a documentation link to docs.rs and README badges
-(crates.io, docs.rs, CI, MSRV, licence). No code changes.
+A documentation link to docs.rs and README badges
+(crates.io, docs.rs, CI, MSRV, licence). serde_json 1.0.157 or later, for RUSTSEC-2026-0649
+and RUSTSEC-2026-0650. No code changes.
 
 ## 0.1.0
 

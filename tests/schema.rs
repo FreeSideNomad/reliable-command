@@ -346,6 +346,39 @@ fn every_migration_is_numbered_in_order_from_one() {
 }
 
 #[tokio::test]
+async fn check_says_how_to_replace_an_invalid_fifo_index() {
+    let pg = Pg::start().await;
+    let mut admin = pg.database("app").await;
+    let q = Queue::new("jobs").unwrap();
+    schema::prepare(&mut admin, OnStart::Migrate, &[&q])
+        .await
+        .unwrap();
+    // what a failed CREATE INDEX CONCURRENTLY leaves
+    admin
+        .batch_execute(
+            "UPDATE pg_index SET indisvalid = false \
+             WHERE indexrelid = 'pgmq.rc_fifo_jobs'::regclass",
+        )
+        .await
+        .unwrap();
+    let e = schema::check(&admin, &[&q]).await.unwrap_err();
+    assert!(
+        matches!(&e, SchemaError::QueueIndexInvalid { name } if name == "jobs"),
+        "{e:?}"
+    );
+    assert!(
+        e.to_string().contains("DROP INDEX pgmq.rc_fifo_jobs"),
+        "{e}"
+    );
+    admin
+        .batch_execute("DROP INDEX pgmq.rc_fifo_jobs")
+        .await
+        .unwrap();
+    q.ensure(&admin).await.unwrap();
+    schema::check(&admin, &[&q]).await.unwrap();
+}
+
+#[tokio::test]
 async fn check_names_a_queue_without_its_fifo_index() {
     let pg = Pg::start().await;
     let mut admin = pg.database("app").await;

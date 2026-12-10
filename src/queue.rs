@@ -119,6 +119,20 @@ impl Queue {
         Ok(row.get(0))
     }
 
+    /// Whether an index named [`Queue::fifo_index`] exists, valid or not.
+    pub(crate) async fn fifo_index_exists(
+        &self,
+        c: &impl GenericClient,
+    ) -> Result<bool, tokio_postgres::Error> {
+        let row = c
+            .query_one(
+                "SELECT to_regclass($1) IS NOT NULL",
+                &[&format!("pgmq.{}", self.fifo_index())],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
     /// Whether the queue exists.
     pub async fn exists(&self, c: &impl GenericClient) -> Result<bool, tokio_postgres::Error> {
         let row = c
@@ -140,8 +154,9 @@ impl Queue {
     /// not in a transaction: an error there would abort the transaction and leave the lock
     /// held until the connection closes. Creating the index locks the queue's table against
     /// writes while the index is built; on a busy queue, a DBA can build it first with
-    /// `CREATE INDEX CONCURRENTLY` (see [`Queue::create_sql`]). An invalid index, which a
-    /// failed `CREATE INDEX CONCURRENTLY` leaves, is dropped and built again.
+    /// `CREATE INDEX CONCURRENTLY` (see [`Queue::create_sql`]). An invalid index (a
+    /// `CREATE INDEX CONCURRENTLY` that failed, or is still running) is left as it is:
+    /// [`crate::schema::check`] reports it, with how to replace it.
     pub async fn ensure(&self, c: &impl GenericClient) -> Result<(), tokio_postgres::Error> {
         if self.exists(c).await? && self.has_fifo_index(c).await? {
             return Ok(());
@@ -171,21 +186,10 @@ impl Queue {
                 }
             }
         }
-        if self.has_fifo_index(c).await? {
+        // an invalid index is a DBA's CREATE INDEX CONCURRENTLY, failed or still running: it
+        // is left to them (schema::check says how to replace it)
+        if self.fifo_index_exists(c).await? {
             return Ok(());
-        }
-        // an invalid index (a failed CREATE INDEX CONCURRENTLY) would make
-        // CREATE INDEX IF NOT EXISTS do nothing
-        let invalid = c
-            .query_one(
-                "SELECT to_regclass($1) IS NOT NULL",
-                &[&format!("pgmq.{}", self.fifo_index())],
-            )
-            .await?
-            .get::<_, bool>(0);
-        if invalid {
-            c.batch_execute(&format!("DROP INDEX pgmq.{}", self.fifo_index()))
-                .await?;
         }
         let made = c.batch_execute(&self.create_index_sql()).await;
         if let Err(e) = made {

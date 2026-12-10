@@ -278,19 +278,26 @@ async fn pgmq_reads_only_when_the_walk_saw_no_head_and_did_not_see_every_message
     tx.rollback().await.unwrap();
 }
 
+/// The oid of queue `jobs`'s FIFO index, if there is one.
+async fn fifo_index_oid(c: &tokio_postgres::Client) -> Option<u32> {
+    c.query_one("SELECT to_regclass('pgmq.rc_fifo_jobs')::oid", &[])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// What a failed (or still running) CREATE INDEX CONCURRENTLY looks like.
+const INVALIDATE: &str = "UPDATE pg_index SET indisvalid = false \
+                          WHERE indexrelid = 'pgmq.rc_fifo_jobs'::regclass";
+
 #[tokio::test]
-async fn ensure_replaces_an_invalid_fifo_index() {
+async fn ensure_leaves_an_invalid_fifo_index_to_the_dba() {
     let (_pg, c, q) = support::ready().await;
-    // what a failed CREATE INDEX CONCURRENTLY leaves behind
-    c.batch_execute(
-        "UPDATE pg_index SET indisvalid = false \
-         WHERE indexrelid = 'pgmq.rc_fifo_jobs'::regclass",
-    )
-    .await
-    .unwrap();
-    assert!(!q.has_fifo_index(&c).await.unwrap());
+    c.batch_execute(INVALIDATE).await.unwrap();
+    let before = fifo_index_oid(&c).await;
     q.ensure(&c).await.unwrap();
-    assert!(q.has_fifo_index(&c).await.unwrap());
+    assert_eq!(fifo_index_oid(&c).await, before);
+    assert!(!q.has_fifo_index(&c).await.unwrap());
 }
 
 /// Run `ensure` on queue `jobs` from 16 connections at once, each opened in its own task, in
@@ -309,7 +316,6 @@ async fn ensure_from_16_at_once(pg: &support::Pg, c: &tokio_postgres::Client, be
         for t in tasks {
             t.await.unwrap().unwrap();
         }
-        assert!(Queue::new("jobs").unwrap().has_fifo_index(c).await.unwrap());
     }
 }
 
@@ -317,16 +323,20 @@ async fn ensure_from_16_at_once(pg: &support::Pg, c: &tokio_postgres::Client, be
 async fn ensure_at_once_on_a_queue_without_its_index_succeeds_on_each() {
     let (pg, c, _q) = support::ready().await;
     ensure_from_16_at_once(&pg, &c, "DROP INDEX pgmq.rc_fifo_jobs").await;
+    assert!(
+        Queue::new("jobs")
+            .unwrap()
+            .has_fifo_index(&c)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
-async fn ensure_at_once_on_a_queue_with_an_invalid_index_succeeds_on_each() {
+async fn ensure_at_once_on_a_queue_with_an_invalid_index_succeeds_on_each_and_leaves_it() {
     let (pg, c, _q) = support::ready().await;
-    ensure_from_16_at_once(
-        &pg,
-        &c,
-        "UPDATE pg_index SET indisvalid = false \
-         WHERE indexrelid = 'pgmq.rc_fifo_jobs'::regclass",
-    )
-    .await;
+    c.batch_execute(INVALIDATE).await.unwrap();
+    let before = fifo_index_oid(&c).await;
+    ensure_from_16_at_once(&pg, &c, "SELECT 1").await;
+    assert_eq!(fifo_index_oid(&c).await, before);
 }

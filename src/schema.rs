@@ -151,6 +151,13 @@ pub enum SchemaError {
         /// The queue's name.
         name: String,
     },
+    /// A queue [`check`] was given has an invalid index, which a `CREATE INDEX CONCURRENTLY`
+    /// that failed (or is still running) leaves: once no build is running, drop it and create
+    /// it again.
+    QueueIndexInvalid {
+        /// The queue's name.
+        name: String,
+    },
     /// The role may not do what is needed (create, or use the schemas, the crate's table or
     /// a queue); nothing changed. A DBA can grant it, or apply [`sql`].
     NotPermitted {
@@ -181,6 +188,15 @@ impl fmt::Display for SchemaError {
                 "queue {name} lacks its index {}: run `reliable-command queue create {name}`",
                 Queue::new(name).map(|q| q.fifo_index()).unwrap_or_default()
             ),
+            SchemaError::QueueIndexInvalid { name } => {
+                let index = Queue::new(name).map(|q| q.fifo_index()).unwrap_or_default();
+                write!(
+                    f,
+                    "queue {name}'s index {index} is invalid (a CREATE INDEX CONCURRENTLY that \
+                     failed or is still running): once no build is running, `DROP INDEX \
+                     pgmq.{index}` and run `reliable-command queue create {name}`"
+                )
+            }
             SchemaError::Behind { applied, required } => write!(
                 f,
                 "schema {SCHEMA} is at version {applied}, this version needs {required}: run \
@@ -363,8 +379,11 @@ pub async fn check(c: &impl GenericClient, queues: &[&Queue]) -> Result<Status, 
             });
         }
         if !q.has_fifo_index(c).await? {
-            return Err(SchemaError::QueueIndexMissing {
-                name: q.name().into(),
+            let name = q.name().into();
+            return Err(if q.fifo_index_exists(c).await? {
+                SchemaError::QueueIndexInvalid { name }
+            } else {
+                SchemaError::QueueIndexMissing { name }
             });
         }
         let table = format!("pgmq.q_{}", q.name());

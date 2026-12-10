@@ -14,6 +14,10 @@ pub const BASE_HEADER: &str = "x-reliable-base";
 /// default group for a message without one. [`Queue::fifo_index`] is on this expression.
 const GROUP_KEY: &str = "(COALESCE(headers->>'x-pgmq-group', '_default_fifo_group'))";
 
+/// How many of the oldest visible messages [`Queue::read`] looks through for a group's head
+/// before it leaves the search to pgmq's `read_grouped_head`.
+pub const READ_WALK: i64 = 1000;
+
 /// A pgmq queue, by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Queue {
@@ -85,8 +89,9 @@ impl Queue {
     }
 
     /// The index [`Queue::read`] finds each group's head with: the group, then the message id.
+    /// Its prefix is not one pgmq uses (`q_`, `a_`), so it never takes another queue's name.
     pub fn fifo_index(&self) -> String {
-        format!("q_{}_fifo", self.name)
+        format!("rc_fifo_{}", self.name)
     }
 
     fn create_index_sql(&self) -> String {
@@ -97,16 +102,18 @@ impl Queue {
         )
     }
 
-    /// Whether the queue's [`Queue::fifo_index`] exists.
+    /// Whether the queue's [`Queue::fifo_index`] exists on its table and is valid (one a
+    /// failed `CREATE INDEX CONCURRENTLY` left behind is not).
     pub async fn has_fifo_index(
         &self,
         c: &impl GenericClient,
     ) -> Result<bool, tokio_postgres::Error> {
         let row = c
             .query_one(
-                "SELECT EXISTS (SELECT 1 FROM pg_indexes \
-                 WHERE schemaname = 'pgmq' AND indexname = $1)",
-                &[&self.fifo_index()],
+                "SELECT EXISTS (SELECT 1 FROM pg_index i \
+                 WHERE i.indexrelid = to_regclass($1) AND i.indrelid = to_regclass($2) \
+                   AND i.indisvalid)",
+                &[&format!("pgmq.{}", self.fifo_index()), &self.table()],
             )
             .await?;
         Ok(row.get(0))
@@ -127,18 +134,37 @@ impl Queue {
     /// left alone, so a role that may only use the queue (not create tables in schema `pgmq`)
     /// can call it too; a queue made before the index (reliable-command 0.1) gets the index,
     /// which needs the table's owner.
+    ///
+    /// Several processes may call it at once: the one that loses the race to create succeeds
+    /// too. Call it on a client, not in a transaction, since a lost race aborts a transaction.
+    /// Creating the index locks the queue's table against writes while the index is built; on
+    /// a busy queue, a DBA can build it first with
+    /// `CREATE INDEX CONCURRENTLY` (see [`Queue::create_sql`]).
     pub async fn ensure(&self, c: &impl GenericClient) -> Result<(), tokio_postgres::Error> {
         if !self.exists(c).await? {
-            c.execute("SELECT pgmq.create($1::text)", &[&self.name])
-                .await?;
+            let made = c
+                .execute("SELECT pgmq.create($1::text)", &[&self.name])
+                .await;
+            if let Err(e) = made {
+                if !(lost_create_race(&e) && self.exists(c).await?) {
+                    return Err(e);
+                }
+            }
         }
         if !self.has_fifo_index(c).await? {
-            c.batch_execute(&self.create_index_sql()).await?;
+            let made = c.batch_execute(&self.create_index_sql()).await;
+            if let Err(e) = made {
+                if !(lost_create_race(&e) && self.has_fifo_index(c).await?) {
+                    return Err(e);
+                }
+            }
         }
         Ok(())
     }
 
-    /// The SQL that creates the queue and its [`Queue::fifo_index`], for a DBA.
+    /// The SQL that creates the queue and its [`Queue::fifo_index`], for a DBA. On a queue
+    /// that is already busy, build the index with `CREATE INDEX CONCURRENTLY` instead (outside
+    /// a transaction), so writes go on while it is built.
     pub fn create_sql(&self) -> String {
         format!(
             "SELECT pgmq.create('{}');\n{}",
@@ -147,16 +173,22 @@ impl Queue {
         )
     }
 
-    /// The SQL [`Queue::read`] runs (`$1` is the seconds to hide the message for), for a
+    /// The SQL [`Queue::read`] runs first (`$1` is the seconds to hide the message for), for a
     /// DBA's `EXPLAIN`. It takes the oldest visible message that is the oldest of its group,
     /// as pgmq's `read_grouped_head` does, but through the primary key and
-    /// [`Queue::fifo_index`] instead of grouping the whole table, so its cost does not grow
-    /// with the queue's depth.
+    /// [`Queue::fifo_index`] instead of grouping the whole table, and only among the
+    /// [`READ_WALK`] oldest visible messages, so its cost does not grow with the queue's depth.
     pub fn read_sql(&self) -> String {
         format!(
-            "WITH head AS (
+            "WITH walk AS MATERIALIZED (
+                SELECT msg_id FROM {t}
+                 WHERE vt <= clock_timestamp()
+                 ORDER BY msg_id
+                 LIMIT {READ_WALK}),
+             head AS (
                 SELECT q.msg_id FROM {t} q
-                 WHERE q.vt <= clock_timestamp()
+                 WHERE q.msg_id IN (SELECT msg_id FROM walk)
+                   AND q.vt <= clock_timestamp()
                    AND NOT EXISTS (SELECT 1 FROM {t} o
                                     WHERE {o_key} = {q_key} AND o.msg_id < q.msg_id)
                  ORDER BY q.msg_id
@@ -228,12 +260,29 @@ impl Queue {
     /// }
     /// # Ok(()) }
     /// ```
+    ///
+    /// When none of the [`READ_WALK`] oldest visible messages is a head (a long backlog behind
+    /// a parked or running head, say), the read is pgmq's `read_grouped_head`, which costs
+    /// what grouping the whole queue costs.
     pub async fn read(
         &self,
         c: &impl GenericClient,
         vt_secs: i32,
     ) -> Result<Option<Message>, tokio_postgres::Error> {
-        let row = c.query_opt(&self.read_sql(), &[&vt_secs]).await?;
+        let mut row = c.query_opt(&self.read_sql(), &[&vt_secs]).await?;
+        if row.is_none() {
+            row = c
+                .query_opt(
+                    &format!(
+                        "SELECT msg_id, read_ct,
+                                read_ct - coalesce((headers->>'{BASE_HEADER}')::integer, 0),
+                                message, headers->>'{GROUP_HEADER}'
+                           FROM pgmq.read_grouped_head($1::text, $2::integer, 1)"
+                    ),
+                    &[&self.name, &vt_secs],
+                )
+                .await?;
+        }
         Ok(row.map(|r| Message {
             msg_id: r.get(0),
             read_ct: r.get(1),
@@ -274,4 +323,12 @@ impl Queue {
             .await?
             == 1)
     }
+}
+
+/// Whether `e` is what a `CREATE ... IF NOT EXISTS` raises when another session created the
+/// same table or index at the same moment.
+fn lost_create_race(e: &tokio_postgres::Error) -> bool {
+    use tokio_postgres::error::SqlState;
+    e.code()
+        .is_some_and(|c| *c == SqlState::UNIQUE_VIOLATION || *c == SqlState::DUPLICATE_TABLE)
 }

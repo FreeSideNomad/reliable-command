@@ -23,7 +23,7 @@ fn queue_names_are_checked() {
     assert_eq!(
         Queue::new("jobs").unwrap().create_sql(),
         "SELECT pgmq.create('jobs');\n\
-         CREATE INDEX IF NOT EXISTS q_jobs_fifo ON pgmq.q_jobs \
+         CREATE INDEX IF NOT EXISTS rc_fifo_jobs ON pgmq.q_jobs \
          ((COALESCE(headers->>'x-pgmq-group', '_default_fifo_group')), msg_id);\n"
     );
 }
@@ -31,7 +31,7 @@ fn queue_names_are_checked() {
 async fn has_fifo_index(c: &tokio_postgres::Client, queue: &str) -> bool {
     c.query_one(
         "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'pgmq' AND indexname = $1)",
-        &[&format!("q_{queue}_fifo")],
+        &[&format!("rc_fifo_{queue}")],
     )
     .await
     .unwrap()
@@ -75,7 +75,7 @@ async fn a_deep_queue_is_read_through_its_indexes_one_head_per_group() {
         .collect();
     let plan = plan.join("\n");
     assert!(!plan.contains("Seq Scan"), "{plan}");
-    assert!(plan.contains("q_jobs_fifo"), "{plan}");
+    assert!(plan.contains("rc_fifo_jobs"), "{plan}");
     let mut seen = std::collections::HashSet::new();
     for _ in 0..200 {
         let m = q.read(&c, 30).await.unwrap().unwrap();
@@ -144,4 +144,101 @@ async fn writes_after_a_lost_lease_change_nothing() {
     let left = support::hidden_for(&c, current.msg_id).await;
     assert!((5.0..=10.0).contains(&left), "{left}");
     assert!(q.delete(&c, &current).await.unwrap());
+}
+
+/// Send `n` messages to `group` in one statement.
+async fn send_many(c: &tokio_postgres::Client, n: i32, group: &str) {
+    c.execute(
+        "SELECT pgmq.send_batch('jobs', array_agg('{}'::jsonb), \
+                array_agg(jsonb_build_object('x-pgmq-group', $2::text))) \
+         FROM generate_series(1, $1) i",
+        &[&n, &group],
+    )
+    .await
+    .unwrap();
+}
+
+/// The most times any plan node that uses the queue's FIFO index ran, when `sql` is analysed
+/// (in a transaction that is rolled back).
+async fn fifo_index_loops(c: &mut tokio_postgres::Client, sql: &str) -> i64 {
+    fn walk(node: &serde_json::Value, max: &mut i64) {
+        if node["Index Name"] == "rc_fifo_jobs" {
+            *max = (*max).max(node["Actual Loops"].as_i64().unwrap());
+        }
+        for child in node["Plans"].as_array().into_iter().flatten() {
+            walk(child, max);
+        }
+    }
+    let tx = c.transaction().await.unwrap();
+    let plan: serde_json::Value = tx
+        .query_one(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}"), &[])
+        .await
+        .unwrap()
+        .get(0);
+    tx.rollback().await.unwrap();
+    let mut max = 0;
+    walk(&plan[0]["Plan"], &mut max);
+    max
+}
+
+#[tokio::test]
+async fn a_backlog_behind_a_parked_head_is_not_walked_on_every_read() {
+    let (_pg, mut c, q) = support::ready().await;
+    send_many(&c, 5000, "parked").await;
+    let head = q.read(&c, 3600).await.unwrap().unwrap();
+    assert_eq!(head.fifo_group.as_deref(), Some("parked"));
+    let other = q.send(&c, &json!({"n": 1}), "other").await.unwrap();
+    c.batch_execute("ANALYZE pgmq.q_jobs").await.unwrap();
+    let loops = fifo_index_loops(&mut c, &q.read_sql().replace("$1::integer", "30")).await;
+    assert!(loops <= 1000, "the read probed the backlog {loops} times");
+    // past the walk's limit, the read still finds the other group's head
+    let m = q.read(&c, 30).await.unwrap().unwrap();
+    assert_eq!(m.msg_id, other);
+    assert!(q.read(&c, 30).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_deep_queue_whose_heads_are_all_busy_reads_nothing_without_walking_it_all() {
+    let (_pg, mut c, q) = support::ready().await;
+    for g in ["a", "b", "c"] {
+        send_many(&c, 2000, g).await;
+    }
+    for _ in 0..3 {
+        q.read(&c, 3600).await.unwrap().unwrap();
+    }
+    c.batch_execute("ANALYZE pgmq.q_jobs").await.unwrap();
+    let loops = fifo_index_loops(&mut c, &q.read_sql().replace("$1::integer", "30")).await;
+    assert!(loops <= 1000, "the read probed {loops} messages");
+    assert!(q.read(&c, 30).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_queue_named_like_another_queues_index_works_in_either_order() {
+    let (_pg, c, _q) = support::ready().await;
+    for (first, second) in [("a", "a_fifo"), ("b_fifo", "b")] {
+        for name in [first, second] {
+            let q = Queue::new(name).unwrap();
+            q.ensure(&c).await.unwrap();
+            assert!(has_fifo_index(&c, name).await, "{name}");
+            q.send(&c, &json!({"n": 1}), "g").await.unwrap();
+            assert!(q.read(&c, 30).await.unwrap().is_some(), "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ensure_run_at_once_from_many_connections_succeeds_on_each() {
+    let (pg, _c, _q) = support::ready().await;
+    for round in 0..5 {
+        let name = format!("race{round}");
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let c = pg.admin().await;
+            let q = Queue::new(&name).unwrap();
+            tasks.push(tokio::spawn(async move { q.ensure(&c).await }));
+        }
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+    }
 }

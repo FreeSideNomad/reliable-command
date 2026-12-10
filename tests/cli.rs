@@ -27,7 +27,12 @@ fn the_sql_commands_need_no_database() {
     assert!(ok && !out.contains("V1__init"), "{out}");
     let (ok, out, _) = cli(&["queue", "sql", "jobs"], None);
     assert!(ok);
-    assert_eq!(out, "SELECT pgmq.create('jobs');\n");
+    assert_eq!(
+        out,
+        "SELECT pgmq.create('jobs');\n\
+         CREATE INDEX IF NOT EXISTS rc_fifo_jobs ON pgmq.q_jobs \
+         ((COALESCE(headers->>'x-pgmq-group', '_default_fifo_group')), msg_id);\n"
+    );
     let (ok, _, err) = cli(&["queue", "sql", "Bad-Name"], None);
     assert!(!ok && err.contains("invalid queue name"), "{err}");
     let (ok, _, err) = cli(&["nonsense"], None);

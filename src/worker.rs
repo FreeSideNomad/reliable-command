@@ -24,6 +24,39 @@ pub enum Failure {
 /// finishing is parked. [`run`] sets the connection's `statement_timeout` to
 /// [`Config::statement_timeout_secs`], so a statement that waits on a lock fails (SQLSTATE
 /// 57014, transient) instead of outliving its lease.
+///
+/// A handler that does its work in one transaction, and records a cancellation as an event:
+///
+/// ```rust,no_run
+/// use reliable_command::worker::{Failure, Handler};
+/// use serde_json::Value;
+/// use tokio_postgres::{Client, Transaction};
+///
+/// struct Ship;
+///
+/// impl Handler for Ship {
+///     async fn handle(&self, c: &mut Client, body: &Value) -> Result<(), Failure> {
+///         let order = body["order"].as_i64();
+///         let retry = |e: tokio_postgres::Error| Failure::Transient(e.to_string());
+///         let tx = c.transaction().await.map_err(retry)?;
+///         tx.execute("UPDATE orders SET shipped = true WHERE id = $1 AND NOT shipped", &[&order])
+///             .await
+///             .map_err(retry)?;
+///         tx.execute("INSERT INTO order_events (order_id, event) VALUES ($1, 'shipped')", &[&order])
+///             .await
+///             .map_err(retry)?;
+///         tx.commit().await.map_err(retry)
+///     }
+///
+///     async fn cancelled(&self, tx: &Transaction<'_>, body: &Value) -> Result<(), String> {
+///         let order = body["order"].as_i64();
+///         tx.execute("INSERT INTO order_events (order_id, event) VALUES ($1, 'not shipped')", &[&order])
+///             .await
+///             .map_err(|e| e.to_string())?;
+///         Ok(())
+///     }
+/// }
+/// ```
 pub trait Handler: Send + Sync {
     /// Run one message. `Ok` deletes it, so it should commit its own work before returning.
     fn handle(
@@ -45,6 +78,20 @@ pub trait Handler: Send + Sync {
 }
 
 /// How workers run.
+///
+/// ```
+/// use reliable_command::worker::Config;
+///
+/// // slower handlers: a longer lease, and more attempts before parking
+/// let cfg = Config {
+///     visibility_secs: 120,
+///     statement_timeout_secs: 90,
+///     max_attempts: 5,
+///     ..Config::default()
+/// };
+/// assert_eq!(cfg.backoff(1), 10);
+/// assert_eq!(cfg.backoff(4), 300); // the last wait repeats
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// How long a read message stays hidden from other workers while it runs. A handler that

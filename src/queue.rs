@@ -178,6 +178,21 @@ impl Queue {
     }
 
     /// Queue `body` at the end of `fifo_group`. Returns the message id.
+    ///
+    /// `c` may be a transaction, so the command is queued only if the work that asks for it
+    /// commits:
+    ///
+    /// ```rust,no_run
+    /// # use reliable_command::queue::Queue;
+    /// # use serde_json::json;
+    /// # async fn f(c: &mut tokio_postgres::Client) -> Result<(), Box<dyn std::error::Error>> {
+    /// let q = Queue::new("orders")?;
+    /// let tx = c.transaction().await?;
+    /// tx.execute("INSERT INTO orders (id) VALUES ($1)", &[&7_i64]).await?;
+    /// q.send(&tx, &json!({ "order": 7, "action": "ship" }), "order:7").await?;
+    /// tx.commit().await?;
+    /// # Ok(()) }
+    /// ```
     pub async fn send(
         &self,
         c: &impl GenericClient,
@@ -197,6 +212,22 @@ impl Queue {
     /// Read the head message of one FIFO group, hidden from other readers for `vt_secs`. A
     /// group whose head is hidden (running, waiting to be retried, or parked in the TSQ) is
     /// skipped, so a group's messages never run out of order or two at a time.
+    ///
+    /// [`crate::worker`] does this for you; by hand, a read is followed by [`Queue::delete`]
+    /// once the work is done, or [`Queue::hide`] to try again later:
+    ///
+    /// ```rust,no_run
+    /// # use reliable_command::queue::Queue;
+    /// # async fn f(c: &tokio_postgres::Client, q: &Queue) -> Result<(), tokio_postgres::Error> {
+    /// if let Some(m) = q.read(c, 30).await? {
+    ///     println!("{} (group {:?}, attempt {})", m.body, m.fifo_group, m.attempt);
+    ///     // ... do the work ...
+    ///     if !q.delete(c, &m).await? {
+    ///         // our 30 s lease expired and another reader has the message now
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
     pub async fn read(
         &self,
         c: &impl GenericClient,

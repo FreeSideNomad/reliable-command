@@ -7,6 +7,30 @@
 //!   says which privilege is missing.
 //! - [`sql`] prints the same migrations as one script, for a DBA or a deploy pipeline.
 //!
+//! An application whose role may not change the schema validates on start, and tells the DBA
+//! what to apply:
+//!
+//! ```rust,no_run
+//! use reliable_command::queue::Queue;
+//! use reliable_command::schema::{self, OnStart, SchemaError};
+//!
+//! # async fn f(c: &mut tokio_postgres::Client) -> Result<(), Box<dyn std::error::Error>> {
+//! let q = Queue::new("orders")?;
+//! match schema::prepare(c, OnStart::Validate, &[&q]).await {
+//!     Ok(status) => println!("schema ready: {status:?}"),
+//!     Err(SchemaError::Behind { applied, .. }) => {
+//!         eprintln!("apply with psql:\n{}", schema::sql(applied));
+//!         return Err("schema behind".into());
+//!     }
+//!     Err(e @ (SchemaError::QueueMissing { .. } | SchemaError::QueueIndexMissing { .. })) => {
+//!         eprintln!("{e}; or apply with psql:\n{}", q.create_sql());
+//!         return Err(e.into());
+//!     }
+//!     Err(e) => return Err(e.into()),
+//! }
+//! # Ok(()) }
+//! ```
+//!
 //! Migrations only ever add (new tables, columns with defaults, indexes) and are written to be
 //! run again safely (`IF NOT EXISTS`), so an older version of the crate keeps working on a
 //! newer schema, and a script can be applied twice. An applied migration is never edited: its

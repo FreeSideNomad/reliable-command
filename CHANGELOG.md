@@ -14,6 +14,10 @@ at a 60,000-deep queue fell from about 20 ms to about 2.5 ms.
 - `Queue::read_sql` and `Queue::fifo_index` show the read's SQL and the index's name, for a
   DBA's `EXPLAIN`.
 
+Documentation: compiled examples for the crate (an application with four workers), sending in
+a transaction, reading by hand, a transactional `Handler` with `cancelled`, `Config`, the
+TSQ operator's tools, and validating the schema for a DBA.
+
 Upgrading: run `reliable-command queue create <name>` (or `prepare` with
 `OnStart::Migrate`) for each queue once, as its owner.
 

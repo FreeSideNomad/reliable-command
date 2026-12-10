@@ -4,6 +4,28 @@
 //! wait behind it: order is kept. An operator retries it (visible again, with fresh attempts;
 //! its read count goes on growing, so no earlier worker's lease comes back to life) or cancels
 //! it (the handler records what that means, and the message is deleted).
+//!
+//! An operator's tools, in a few lines:
+//!
+//! ```rust,no_run
+//! # use reliable_command::worker::{Failure, Handler};
+//! # struct Ship;
+//! # impl Handler for Ship {
+//! #     async fn handle(&self, _: &mut tokio_postgres::Client, _: &serde_json::Value) -> Result<(), Failure> { Ok(()) }
+//! # }
+//! use reliable_command::{queue::Queue, tsq};
+//!
+//! # async fn f(c: &mut tokio_postgres::Client) -> Result<(), Box<dyn std::error::Error>> {
+//! let q = Queue::new("orders")?;
+//! for item in tsq::list(&*c, &q).await? {
+//!     println!("{} {:?}: {} ({} attempts)", item.id, item.fifo_group, item.reason, item.attempts);
+//! }
+//! // the cause is fixed: run entry 42 again, still at the head of its group
+//! tsq::retry(c, &q, 42).await?;
+//! // or give up on entry 43: `Ship::cancelled` records that, and its group goes on
+//! tsq::cancel(c, &q, 43, "the customer cancelled the order", &Ship).await?;
+//! # Ok(()) }
+//! ```
 use crate::queue::{Message, Queue};
 use crate::worker::Handler;
 use serde::Serialize;

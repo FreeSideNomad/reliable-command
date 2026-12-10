@@ -190,7 +190,8 @@ async fn a_backlog_behind_a_parked_head_is_not_walked_on_every_read() {
     let other = q.send(&c, &json!({"n": 1}), "other").await.unwrap();
     c.batch_execute("ANALYZE pgmq.q_jobs").await.unwrap();
     let loops = fifo_index_loops(&mut c, &q.read_sql().replace("$1::integer", "30")).await;
-    assert!(loops <= 1000, "the read probed the backlog {loops} times");
+    // the walk holds one group: only its oldest message is probed
+    assert!(loops <= 1, "the read probed the backlog {loops} times");
     // past the walk's limit, the read still finds the other group's head
     let m = q.read(&c, 30).await.unwrap().unwrap();
     assert_eq!(m.msg_id, other);
@@ -208,7 +209,7 @@ async fn a_deep_queue_whose_heads_are_all_busy_reads_nothing_without_walking_it_
     }
     c.batch_execute("ANALYZE pgmq.q_jobs").await.unwrap();
     let loops = fifo_index_loops(&mut c, &q.read_sql().replace("$1::integer", "30")).await;
-    assert!(loops <= 1000, "the read probed {loops} messages");
+    assert!(loops <= 3, "the read probed {loops} messages");
     assert!(q.read(&c, 30).await.unwrap().is_none());
 }
 
@@ -241,4 +242,53 @@ async fn ensure_run_at_once_from_many_connections_succeeds_on_each() {
             t.await.unwrap().unwrap();
         }
     }
+}
+
+/// How many times `pgmq.read_grouped_head` has run in the transaction so far.
+async fn pgmq_reads(tx: &tokio_postgres::Transaction<'_>) -> i64 {
+    tx.query_one(
+        "SELECT coalesce(sum(calls), 0)::bigint FROM pg_stat_xact_user_functions \
+         WHERE schemaname = 'pgmq' AND funcname = 'read_grouped_head'",
+        &[],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+#[tokio::test]
+async fn pgmq_reads_only_when_the_walk_saw_no_head_and_did_not_see_every_message() {
+    let (_pg, mut c, q) = support::ready().await;
+    c.batch_execute("SET track_functions = 'all'")
+        .await
+        .unwrap();
+    send_many(&c, 500, "a").await;
+    q.read(&c, 3600).await.unwrap().unwrap();
+    // 499 visible messages, none a head: the walk saw them all, so pgmq would find none
+    let tx = c.transaction().await.unwrap();
+    assert!(q.read(&tx, 30).await.unwrap().is_none());
+    assert_eq!(pgmq_reads(&tx).await, 0);
+    tx.rollback().await.unwrap();
+    // past the walk's limit, another group's head is pgmq's to find
+    send_many(&c, 1000, "a").await;
+    let other = q.send(&c, &json!({"n": 1}), "b").await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    assert_eq!(q.read(&tx, 30).await.unwrap().unwrap().msg_id, other);
+    assert_eq!(pgmq_reads(&tx).await, 1);
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn ensure_replaces_an_invalid_fifo_index() {
+    let (_pg, c, q) = support::ready().await;
+    // what a failed CREATE INDEX CONCURRENTLY leaves behind
+    c.batch_execute(
+        "UPDATE pg_index SET indisvalid = false \
+         WHERE indexrelid = 'pgmq.rc_fifo_jobs'::regclass",
+    )
+    .await
+    .unwrap();
+    assert!(!q.has_fifo_index(&c).await.unwrap());
+    q.ensure(&c).await.unwrap();
+    assert!(q.has_fifo_index(&c).await.unwrap());
 }

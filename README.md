@@ -12,7 +12,8 @@ the Java library [jrcmd](https://github.com/FreeSideNomad/jrcmd).
 - **Order per group.** Each message belongs to a FIFO group (an account, an order, a
   customer). A group's messages run one at a time, in the order sent; different groups run in
   parallel. The read takes what pgmq's `read_grouped_head` would, but through an index on
-  (group, message id), so its cost does not grow with the queue's depth.
+  (group, message id), so its cost does not grow with the queue's depth while there are free
+  heads among the 1,000 oldest visible messages; past that it falls back to pgmq's read.
 - **Retries.** A transient failure is retried after a backoff (10 s, then 60 s; 3 attempts by
   default, as jrcmd). The group waits meanwhile.
 - **Troubleshooting queue (TSQ).** A message that cannot complete is parked: it stays at the

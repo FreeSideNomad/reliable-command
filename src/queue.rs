@@ -139,7 +139,8 @@ impl Queue {
     /// too. Call it on a client, not in a transaction, since a lost race aborts a transaction.
     /// Creating the index locks the queue's table against writes while the index is built; on
     /// a busy queue, a DBA can build it first with
-    /// `CREATE INDEX CONCURRENTLY` (see [`Queue::create_sql`]).
+    /// `CREATE INDEX CONCURRENTLY` (see [`Queue::create_sql`]). An invalid index, which a
+    /// failed `CREATE INDEX CONCURRENTLY` leaves, is dropped and built again.
     pub async fn ensure(&self, c: &impl GenericClient) -> Result<(), tokio_postgres::Error> {
         if !self.exists(c).await? {
             let made = c
@@ -152,6 +153,10 @@ impl Queue {
             }
         }
         if !self.has_fifo_index(c).await? {
+            // an invalid index (a failed CREATE INDEX CONCURRENTLY) would make
+            // CREATE INDEX IF NOT EXISTS do nothing
+            c.batch_execute(&format!("DROP INDEX IF EXISTS pgmq.{}", self.fifo_index()))
+                .await?;
             let made = c.batch_execute(&self.create_index_sql()).await;
             if let Err(e) = made {
                 if !(lost_create_race(&e) && self.has_fifo_index(c).await?) {
@@ -176,34 +181,46 @@ impl Queue {
     /// The SQL [`Queue::read`] runs first (`$1` is the seconds to hide the message for), for a
     /// DBA's `EXPLAIN`. It takes the oldest visible message that is the oldest of its group,
     /// as pgmq's `read_grouped_head` does, but through the primary key and
-    /// [`Queue::fifo_index`] instead of grouping the whole table, and only among the
-    /// [`READ_WALK`] oldest visible messages, so its cost does not grow with the queue's depth.
+    /// [`Queue::fifo_index`] instead of grouping the whole table: among the [`READ_WALK`]
+    /// oldest visible messages, it probes only each group's first.
+    ///
+    /// It returns the message read, with `true` first; or, when it read none but did not see
+    /// every visible message, one row whose first column is `false` (pgmq's read may still
+    /// find a head further on); or no row when there is nothing to read.
     pub fn read_sql(&self) -> String {
         format!(
             "WITH walk AS MATERIALIZED (
-                SELECT msg_id FROM {t}
+                SELECT msg_id, {key} AS grp FROM {t}
                  WHERE vt <= clock_timestamp()
                  ORDER BY msg_id
                  LIMIT {READ_WALK}),
+             firsts AS (SELECT min(msg_id) AS msg_id FROM walk GROUP BY grp),
              head AS (
                 SELECT q.msg_id FROM {t} q
-                 WHERE q.msg_id IN (SELECT msg_id FROM walk)
+                 WHERE q.msg_id IN (SELECT msg_id FROM firsts)
                    AND q.vt <= clock_timestamp()
                    AND NOT EXISTS (SELECT 1 FROM {t} o
                                     WHERE {o_key} = {q_key} AND o.msg_id < q.msg_id)
                  ORDER BY q.msg_id
                  LIMIT 1
-                 FOR UPDATE SKIP LOCKED)
-             UPDATE {t} m
-                SET vt = clock_timestamp() + make_interval(secs => $1::integer),
-                    read_ct = m.read_ct + 1,
-                    last_read_at = clock_timestamp()
-               FROM head
-              WHERE m.msg_id = head.msg_id
-             RETURNING m.msg_id, m.read_ct,
-                       m.read_ct - coalesce((m.headers->>'{BASE_HEADER}')::integer, 0),
-                       m.message, m.headers->>'{GROUP_HEADER}'",
+                 FOR UPDATE SKIP LOCKED),
+             got AS (
+                UPDATE {t} m
+                   SET vt = clock_timestamp() + make_interval(secs => $1::integer),
+                       read_ct = m.read_ct + 1,
+                       last_read_at = clock_timestamp()
+                  FROM head
+                 WHERE m.msg_id = head.msg_id
+                RETURNING m.msg_id, m.read_ct,
+                          m.read_ct - coalesce((m.headers->>'{BASE_HEADER}')::integer, 0) AS attempt,
+                          m.message, m.headers->>'{GROUP_HEADER}' AS grp)
+             SELECT true, msg_id, read_ct, attempt, message, grp FROM got
+             UNION ALL
+             SELECT false, NULL::bigint, NULL::integer, NULL::integer, NULL::jsonb, NULL::text
+              WHERE NOT EXISTS (SELECT 1 FROM got)
+                AND (SELECT count(*) FROM walk) = {READ_WALK}",
             t = self.table(),
+            key = GROUP_KEY,
             o_key = GROUP_KEY.replace("headers", "o.headers"),
             q_key = GROUP_KEY.replace("headers", "q.headers"),
         )
@@ -261,34 +278,36 @@ impl Queue {
     /// # Ok(()) }
     /// ```
     ///
-    /// When none of the [`READ_WALK`] oldest visible messages is a head (a long backlog behind
-    /// a parked or running head, say), the read is pgmq's `read_grouped_head`, which costs
-    /// what grouping the whole queue costs.
+    /// When none of the [`READ_WALK`] oldest visible messages is a head and there are more
+    /// visible messages than that (a long backlog behind a parked or running head, say), the
+    /// read is then pgmq's `read_grouped_head`, which costs what grouping the whole queue costs.
     pub async fn read(
         &self,
         c: &impl GenericClient,
         vt_secs: i32,
     ) -> Result<Option<Message>, tokio_postgres::Error> {
-        let mut row = c.query_opt(&self.read_sql(), &[&vt_secs]).await?;
-        if row.is_none() {
-            row = c
-                .query_opt(
+        let row = match c.query_opt(&self.read_sql(), &[&vt_secs]).await? {
+            None => return Ok(None),
+            Some(r) if r.get::<_, bool>(0) => Some(r),
+            Some(_) => {
+                c.query_opt(
                     &format!(
-                        "SELECT msg_id, read_ct,
+                        "SELECT true, msg_id, read_ct,
                                 read_ct - coalesce((headers->>'{BASE_HEADER}')::integer, 0),
                                 message, headers->>'{GROUP_HEADER}'
                            FROM pgmq.read_grouped_head($1::text, $2::integer, 1)"
                     ),
                     &[&self.name, &vt_secs],
                 )
-                .await?;
-        }
+                .await?
+            }
+        };
         Ok(row.map(|r| Message {
-            msg_id: r.get(0),
-            read_ct: r.get(1),
-            attempt: r.get(2),
-            body: r.get(3),
-            fifo_group: r.get(4),
+            msg_id: r.get(1),
+            read_ct: r.get(2),
+            attempt: r.get(3),
+            body: r.get(4),
+            fifo_group: r.get(5),
         }))
     }
 

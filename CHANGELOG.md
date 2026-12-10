@@ -7,14 +7,16 @@ on every call, so its cost grew with the queue's depth (and its dead rows). It t
 message, the oldest visible one that is the oldest of its group, through the primary key and
 a new index on (group, message id), `pgmq.rc_fifo_<name>`. In the hptp-ledger load test a read
 at a 60,000-deep queue fell from about 20 ms to about 2.5 ms. It looks through at most the
-1,000 (`READ_WALK`) oldest visible messages; when none of them is a group's head (a long
-backlog behind a parked head, say), the read is pgmq's `read_grouped_head`, as in 0.1.
+1,000 (`READ_WALK`) oldest visible messages and probes only each group's first; when none of
+them is a group's head and more messages are visible (a long backlog behind a parked head,
+say), the read is pgmq's `read_grouped_head`, as in 0.1.
 
 - `Queue::ensure` creates the index, also on a queue made by 0.1 (this needs the table's
   owner, and locks the table against writes while it is built: on a busy queue, build it
   first with `CREATE INDEX CONCURRENTLY`); `Queue::create_sql` includes it. Several processes
   may call `ensure` at once: the one that loses the race to create succeeds too.
-- `Queue::has_fifo_index` counts only a valid index on the queue's own table.
+- `Queue::has_fifo_index` counts only a valid index on the queue's own table; `ensure`
+  replaces an invalid one (left by a failed `CREATE INDEX CONCURRENTLY`).
 - `schema::check` fails with the new `SchemaError::QueueIndexMissing` for a queue without it.
 - `Queue::read_sql` and `Queue::fifo_index` show the read's SQL and the index's name, for a
   DBA's `EXPLAIN`.

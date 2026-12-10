@@ -344,3 +344,29 @@ fn every_migration_is_numbered_in_order_from_one() {
     }
     assert_eq!(schema::checksum("a").len(), 64);
 }
+
+#[tokio::test]
+async fn check_names_a_queue_without_its_fifo_index() {
+    let pg = Pg::start().await;
+    let mut admin = pg.database("app").await;
+    schema::migrate(&mut admin).await.unwrap();
+    let q = Queue::new("jobs").unwrap();
+    // made by reliable-command 0.1: pgmq's queue, no index
+    admin
+        .execute("SELECT pgmq.create('jobs')", &[])
+        .await
+        .unwrap();
+    let e = schema::check(&admin, &[&q]).await.unwrap_err();
+    assert!(
+        matches!(&e, SchemaError::QueueIndexMissing { name } if name == "jobs"),
+        "{e:?}"
+    );
+    assert!(
+        e.to_string().contains("reliable-command queue create jobs"),
+        "{e}"
+    );
+    schema::prepare(&mut admin, OnStart::Migrate, &[&q])
+        .await
+        .unwrap();
+    schema::check(&admin, &[&q]).await.unwrap();
+}

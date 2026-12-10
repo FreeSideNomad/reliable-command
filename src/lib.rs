@@ -1,7 +1,7 @@
 //! A command bus on PostgreSQL and [pgmq](https://github.com/pgmq/pgmq) (1.13 or later).
 //!
 //! - [`queue`]: send messages into FIFO groups; a group's messages run one at a time, in the
-//!   order sent (pgmq's `read_grouped_head`).
+//!   order sent (what pgmq's `read_grouped_head` takes, read through an index).
 //! - [`worker`]: read a message, run it through your [`worker::Handler`], then delete it, retry
 //!   it after a backoff, or park it in the troubleshooting queue.
 //! - [`tsq`]: the troubleshooting queue. A parked message keeps its group waiting until an

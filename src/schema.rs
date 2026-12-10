@@ -121,6 +121,12 @@ pub enum SchemaError {
         /// The queue's name.
         name: String,
     },
+    /// A queue [`check`] was given lacks the index [`Queue::read`] needs (made by
+    /// reliable-command 0.1): create it as [`SchemaError::QueueMissing`] says.
+    QueueIndexMissing {
+        /// The queue's name.
+        name: String,
+    },
     /// The role may not do what is needed (create, or use the schemas, the crate's table or
     /// a queue); nothing changed. A DBA can grant it, or apply [`sql`].
     NotPermitted {
@@ -145,6 +151,11 @@ impl fmt::Display for SchemaError {
             SchemaError::QueueMissing { name } => write!(
                 f,
                 "queue {name} does not exist: run `reliable-command queue create {name}`"
+            ),
+            SchemaError::QueueIndexMissing { name } => write!(
+                f,
+                "queue {name} lacks its index {}: run `reliable-command queue create {name}`",
+                Queue::new(name).map(|q| q.fifo_index()).unwrap_or_default()
             ),
             SchemaError::Behind { applied, required } => write!(
                 f,
@@ -324,6 +335,11 @@ pub async fn check(c: &impl GenericClient, queues: &[&Queue]) -> Result<Status, 
     for q in queues {
         if !q.exists(c).await? {
             return Err(SchemaError::QueueMissing {
+                name: q.name().into(),
+            });
+        }
+        if !q.has_fifo_index(c).await? {
+            return Err(SchemaError::QueueIndexMissing {
                 name: q.name().into(),
             });
         }

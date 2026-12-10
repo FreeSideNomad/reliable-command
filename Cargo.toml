@@ -1,6 +1,6 @@
 [package]
 name = "reliable-command"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "A command bus on PostgreSQL and pgmq: FIFO order per group, retries with backoff, a troubleshooting queue for operators, and versioned schema migrations"

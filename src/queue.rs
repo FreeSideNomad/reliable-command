@@ -10,6 +10,10 @@ pub const GROUP_HEADER: &str = "x-pgmq-group";
 /// message's attempts count afresh while its read count, the lease, never repeats.
 pub const BASE_HEADER: &str = "x-reliable-base";
 
+/// A message's group as pgmq's `read_grouped_head` keys it: [`GROUP_HEADER`], or pgmq's
+/// default group for a message without one. [`Queue::fifo_index`] is on this expression.
+const GROUP_KEY: &str = "(COALESCE(headers->>'x-pgmq-group', '_default_fifo_group'))";
+
 /// A pgmq queue, by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Queue {
@@ -80,6 +84,34 @@ impl Queue {
         format!("pgmq.q_{}", self.name)
     }
 
+    /// The index [`Queue::read`] finds each group's head with: the group, then the message id.
+    pub fn fifo_index(&self) -> String {
+        format!("q_{}_fifo", self.name)
+    }
+
+    fn create_index_sql(&self) -> String {
+        format!(
+            "CREATE INDEX IF NOT EXISTS {} ON {} ({GROUP_KEY}, msg_id);\n",
+            self.fifo_index(),
+            self.table()
+        )
+    }
+
+    /// Whether the queue's [`Queue::fifo_index`] exists.
+    pub async fn has_fifo_index(
+        &self,
+        c: &impl GenericClient,
+    ) -> Result<bool, tokio_postgres::Error> {
+        let row = c
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_indexes \
+                 WHERE schemaname = 'pgmq' AND indexname = $1)",
+                &[&self.fifo_index()],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
     /// Whether the queue exists.
     pub async fn exists(&self, c: &impl GenericClient) -> Result<bool, tokio_postgres::Error> {
         let row = c
@@ -91,19 +123,58 @@ impl Queue {
         Ok(row.is_some())
     }
 
-    /// Create the queue if it does not exist. An existing queue is left alone, so a role that
-    /// may only use the queue (not create tables in schema `pgmq`) can call it too.
+    /// Create the queue and its [`Queue::fifo_index`] if they do not exist. A complete queue is
+    /// left alone, so a role that may only use the queue (not create tables in schema `pgmq`)
+    /// can call it too; a queue made before the index (reliable-command 0.1) gets the index,
+    /// which needs the table's owner.
     pub async fn ensure(&self, c: &impl GenericClient) -> Result<(), tokio_postgres::Error> {
         if !self.exists(c).await? {
             c.execute("SELECT pgmq.create($1::text)", &[&self.name])
                 .await?;
         }
+        if !self.has_fifo_index(c).await? {
+            c.batch_execute(&self.create_index_sql()).await?;
+        }
         Ok(())
     }
 
-    /// The SQL that creates the queue, for a DBA.
+    /// The SQL that creates the queue and its [`Queue::fifo_index`], for a DBA.
     pub fn create_sql(&self) -> String {
-        format!("SELECT pgmq.create('{}');\n", self.name)
+        format!(
+            "SELECT pgmq.create('{}');\n{}",
+            self.name,
+            self.create_index_sql()
+        )
+    }
+
+    /// The SQL [`Queue::read`] runs (`$1` is the seconds to hide the message for), for a
+    /// DBA's `EXPLAIN`. It takes the oldest visible message that is the oldest of its group,
+    /// as pgmq's `read_grouped_head` does, but through the primary key and
+    /// [`Queue::fifo_index`] instead of grouping the whole table, so its cost does not grow
+    /// with the queue's depth.
+    pub fn read_sql(&self) -> String {
+        format!(
+            "WITH head AS (
+                SELECT q.msg_id FROM {t} q
+                 WHERE q.vt <= clock_timestamp()
+                   AND NOT EXISTS (SELECT 1 FROM {t} o
+                                    WHERE {o_key} = {q_key} AND o.msg_id < q.msg_id)
+                 ORDER BY q.msg_id
+                 LIMIT 1
+                 FOR UPDATE SKIP LOCKED)
+             UPDATE {t} m
+                SET vt = clock_timestamp() + make_interval(secs => $1::integer),
+                    read_ct = m.read_ct + 1,
+                    last_read_at = clock_timestamp()
+               FROM head
+              WHERE m.msg_id = head.msg_id
+             RETURNING m.msg_id, m.read_ct,
+                       m.read_ct - coalesce((m.headers->>'{BASE_HEADER}')::integer, 0),
+                       m.message, m.headers->>'{GROUP_HEADER}'",
+            t = self.table(),
+            o_key = GROUP_KEY.replace("headers", "o.headers"),
+            q_key = GROUP_KEY.replace("headers", "q.headers"),
+        )
     }
 
     /// Queue `body` at the end of `fifo_group`. Returns the message id.
@@ -131,15 +202,7 @@ impl Queue {
         c: &impl GenericClient,
         vt_secs: i32,
     ) -> Result<Option<Message>, tokio_postgres::Error> {
-        let row = c
-            .query_opt(
-                "SELECT msg_id, read_ct,
-                        read_ct - coalesce((headers->>'x-reliable-base')::integer, 0),
-                        message, headers->>'x-pgmq-group'
-                 FROM pgmq.read_grouped_head($1::text, $2::integer, 1)",
-                &[&self.name, &vt_secs],
-            )
-            .await?;
+        let row = c.query_opt(&self.read_sql(), &[&vt_secs]).await?;
         Ok(row.map(|r| Message {
             msg_id: r.get(0),
             read_ct: r.get(1),

@@ -22,8 +22,70 @@ fn queue_names_are_checked() {
     }
     assert_eq!(
         Queue::new("jobs").unwrap().create_sql(),
-        "SELECT pgmq.create('jobs');\n"
+        "SELECT pgmq.create('jobs');\n\
+         CREATE INDEX IF NOT EXISTS q_jobs_fifo ON pgmq.q_jobs \
+         ((COALESCE(headers->>'x-pgmq-group', '_default_fifo_group')), msg_id);\n"
     );
+}
+
+async fn has_fifo_index(c: &tokio_postgres::Client, queue: &str) -> bool {
+    c.query_one(
+        "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'pgmq' AND indexname = $1)",
+        &[&format!("q_{queue}_fifo")],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+#[tokio::test]
+async fn ensure_creates_the_fifo_index_also_on_a_queue_made_before_it() {
+    let (_pg, c, _q) = support::ready().await;
+    let q = Queue::new("older").unwrap();
+    // a queue created by an earlier version: pgmq's table, no index
+    c.execute("SELECT pgmq.create('older')", &[]).await.unwrap();
+    assert!(!has_fifo_index(&c, "older").await);
+    q.ensure(&c).await.unwrap();
+    assert!(has_fifo_index(&c, "older").await);
+    let fresh = Queue::new("fresh").unwrap();
+    fresh.ensure(&c).await.unwrap();
+    assert!(has_fifo_index(&c, "fresh").await);
+}
+
+#[tokio::test]
+async fn a_deep_queue_is_read_through_its_indexes_one_head_per_group() {
+    let (_pg, c, q) = support::ready().await;
+    // 200 groups, 20 messages each, sent interleaved: 4,000 deep
+    c.batch_execute(
+        "SELECT pgmq.send_batch('jobs', array_agg('{}'::jsonb), \
+                array_agg(jsonb_build_object('x-pgmq-group', 'g' || (i % 200)))) \
+         FROM generate_series(1, 4000) i; ANALYZE pgmq.q_jobs",
+    )
+    .await
+    .unwrap();
+    c.batch_execute(&format!("PREPARE r(integer) AS {}", q.read_sql()))
+        .await
+        .unwrap();
+    let plan: Vec<String> = c
+        .query("EXPLAIN EXECUTE r(30)", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let plan = plan.join("\n");
+    assert!(!plan.contains("Seq Scan"), "{plan}");
+    assert!(plan.contains("q_jobs_fifo"), "{plan}");
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..200 {
+        let m = q.read(&c, 30).await.unwrap().unwrap();
+        assert!(seen.insert(m.fifo_group.clone().unwrap()), "{m:?}");
+        // each group's head is its oldest message: g<k>'s first is message k (k = 1..199), g0's is 200
+        let k: i64 = m.fifo_group.as_deref().unwrap()[1..].parse().unwrap();
+        assert_eq!(m.msg_id, if k == 0 { 200 } else { k }, "{m:?}");
+    }
+    // every head is now hidden: nothing else may be read
+    assert!(q.read(&c, 30).await.unwrap().is_none());
 }
 
 #[tokio::test]

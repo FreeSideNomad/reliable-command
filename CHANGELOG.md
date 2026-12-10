@@ -14,7 +14,8 @@ say), the read is pgmq's `read_grouped_head`, as in 0.1.
 - `Queue::ensure` creates the index, also on a queue made by 0.1 (this needs the table's
   owner, and locks the table against writes while it is built: on a busy queue, build it
   first with `CREATE INDEX CONCURRENTLY`); `Queue::create_sql` includes it. Several processes
-  may call `ensure` at once: the one that loses the race to create succeeds too.
+  may call `ensure` at once: it works under an advisory lock on the queue's name, and a
+  complete queue takes no lock at all.
 - `Queue::has_fifo_index` counts only a valid index on the queue's own table; `ensure`
   replaces an invalid one (left by a failed `CREATE INDEX CONCURRENTLY`).
 - `schema::check` fails with the new `SchemaError::QueueIndexMissing` for a queue without it.

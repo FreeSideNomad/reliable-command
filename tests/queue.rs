@@ -292,3 +292,41 @@ async fn ensure_replaces_an_invalid_fifo_index() {
     q.ensure(&c).await.unwrap();
     assert!(q.has_fifo_index(&c).await.unwrap());
 }
+
+/// Run `ensure` on queue `jobs` from 16 connections at once, each opened in its own task, in
+/// `rounds` rounds; `before` runs before each round.
+async fn ensure_from_16_at_once(pg: &support::Pg, c: &tokio_postgres::Client, before: &str) {
+    for _ in 0..10 {
+        c.batch_execute(before).await.unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let url = pg.url("postgres", "postgres");
+            tasks.push(tokio::spawn(async move {
+                let c = support::connect(&url).await;
+                Queue::new("jobs").unwrap().ensure(&c).await
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        assert!(Queue::new("jobs").unwrap().has_fifo_index(c).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn ensure_at_once_on_a_queue_without_its_index_succeeds_on_each() {
+    let (pg, c, _q) = support::ready().await;
+    ensure_from_16_at_once(&pg, &c, "DROP INDEX pgmq.rc_fifo_jobs").await;
+}
+
+#[tokio::test]
+async fn ensure_at_once_on_a_queue_with_an_invalid_index_succeeds_on_each() {
+    let (pg, c, _q) = support::ready().await;
+    ensure_from_16_at_once(
+        &pg,
+        &c,
+        "UPDATE pg_index SET indisvalid = false \
+         WHERE indexrelid = 'pgmq.rc_fifo_jobs'::regclass",
+    )
+    .await;
+}

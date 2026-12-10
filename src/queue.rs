@@ -135,13 +135,32 @@ impl Queue {
     /// can call it too; a queue made before the index (reliable-command 0.1) gets the index,
     /// which needs the table's owner.
     ///
-    /// Several processes may call it at once: the one that loses the race to create succeeds
-    /// too. Call it on a client, not in a transaction, since a lost race aborts a transaction.
-    /// Creating the index locks the queue's table against writes while the index is built; on
-    /// a busy queue, a DBA can build it first with
+    /// Several processes may call it at once: the work is done under an advisory lock on the
+    /// queue's name, so one of them creates and the others find it done. Call it on a client,
+    /// not in a transaction: an error there would abort the transaction and leave the lock
+    /// held until the connection closes. Creating the index locks the queue's table against
+    /// writes while the index is built; on a busy queue, a DBA can build it first with
     /// `CREATE INDEX CONCURRENTLY` (see [`Queue::create_sql`]). An invalid index, which a
     /// failed `CREATE INDEX CONCURRENTLY` leaves, is dropped and built again.
     pub async fn ensure(&self, c: &impl GenericClient) -> Result<(), tokio_postgres::Error> {
+        if self.exists(c).await? && self.has_fifo_index(c).await? {
+            return Ok(());
+        }
+        let key = format!("reliable-command queue {}", self.name);
+        c.execute("SELECT pg_advisory_lock(hashtext($1))", &[&key])
+            .await?;
+        let made = self.create_missing(c).await;
+        let unlocked = c
+            .execute("SELECT pg_advisory_unlock(hashtext($1))", &[&key])
+            .await;
+        made?;
+        unlocked.map(|_| ())
+    }
+
+    /// [`Queue::ensure`]'s work, under its lock. A queue or index made at the same moment by
+    /// something that does not take the lock (an older version, a DBA) is a lost race, not an
+    /// error.
+    async fn create_missing(&self, c: &impl GenericClient) -> Result<(), tokio_postgres::Error> {
         if !self.exists(c).await? {
             let made = c
                 .execute("SELECT pgmq.create($1::text)", &[&self.name])
@@ -152,16 +171,26 @@ impl Queue {
                 }
             }
         }
-        if !self.has_fifo_index(c).await? {
-            // an invalid index (a failed CREATE INDEX CONCURRENTLY) would make
-            // CREATE INDEX IF NOT EXISTS do nothing
-            c.batch_execute(&format!("DROP INDEX IF EXISTS pgmq.{}", self.fifo_index()))
+        if self.has_fifo_index(c).await? {
+            return Ok(());
+        }
+        // an invalid index (a failed CREATE INDEX CONCURRENTLY) would make
+        // CREATE INDEX IF NOT EXISTS do nothing
+        let invalid = c
+            .query_one(
+                "SELECT to_regclass($1) IS NOT NULL",
+                &[&format!("pgmq.{}", self.fifo_index())],
+            )
+            .await?
+            .get::<_, bool>(0);
+        if invalid {
+            c.batch_execute(&format!("DROP INDEX pgmq.{}", self.fifo_index()))
                 .await?;
-            let made = c.batch_execute(&self.create_index_sql()).await;
-            if let Err(e) = made {
-                if !(lost_create_race(&e) && self.has_fifo_index(c).await?) {
-                    return Err(e);
-                }
+        }
+        let made = c.batch_execute(&self.create_index_sql()).await;
+        if let Err(e) = made {
+            if !(lost_create_race(&e) && self.has_fifo_index(c).await?) {
+                return Err(e);
             }
         }
         Ok(())

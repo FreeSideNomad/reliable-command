@@ -413,3 +413,26 @@ async fn a_prepared_read_reads_as_read_does() {
     );
     assert!(q.read_prepared(&c, &read, 30).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn a_parked_head_with_one_message_behind_it_does_not_send_reads_to_pgmq() {
+    let (_pg, mut c, q) = support::ready().await;
+    c.batch_execute("SET track_functions = 'all'")
+        .await
+        .unwrap();
+    // group p: its head parked (hidden for an hour) and one message behind it
+    q.send(&c, &json!({"n": 0}), "p").await.unwrap();
+    q.read(&c, 3600).await.unwrap().unwrap();
+    q.send(&c, &json!({"n": 1}), "p").await.unwrap();
+    // more than READ_WALK messages sent and finished since: their ids are gone
+    send_many(&c, 1500, "done").await;
+    c.batch_execute("DELETE FROM pgmq.q_jobs WHERE headers->>'x-pgmq-group' = 'done'")
+        .await
+        .unwrap();
+    let live = q.send(&c, &json!({"n": 2}), "live").await.unwrap();
+    c.batch_execute("ANALYZE pgmq.q_jobs").await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    assert_eq!(q.read(&tx, 30).await.unwrap().unwrap().msg_id, live);
+    assert_eq!(pgmq_reads(&tx).await, 0);
+    tx.rollback().await.unwrap();
+}

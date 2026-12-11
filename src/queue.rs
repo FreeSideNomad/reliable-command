@@ -44,9 +44,12 @@ impl fmt::Display for InvalidName {
 
 impl std::error::Error for InvalidName {}
 
-/// [`Queue::read`]'s statement, prepared on one connection by [`Queue::prepare_read`].
+/// [`Queue::read`]'s statements, prepared on one connection by [`Queue::prepare_read`].
 #[derive(Debug, Clone)]
-pub struct ReadStatement(tokio_postgres::Statement);
+pub struct ReadStatement {
+    first: tokio_postgres::Statement,
+    walk: tokio_postgres::Statement,
+}
 
 /// A message read from a queue. Its `read_ct` is the lease: the writes that follow a read
 /// ([`Queue::delete`], [`Queue::hide`], [`crate::tsq::put`]) apply only while the message's
@@ -267,13 +270,61 @@ impl Queue {
         )
     }
 
+    /// The SQL [`Queue::read`] runs second, when [`Queue::read_sql`] found no head within its
+    /// walk but visible messages lie past it (a parked or retrying head with messages behind
+    /// it, whose ids the finished messages since have spread): among the [`READ_WALK`] oldest
+    /// visible messages, it probes each group's first. It returns as [`Queue::read_sql`] does,
+    /// `false` meaning it saw [`READ_WALK`] messages and no head, so pgmq's read may still
+    /// find one further on.
+    pub fn walk_sql(&self) -> String {
+        format!(
+            "WITH walk AS MATERIALIZED (
+                SELECT msg_id, {key} AS grp FROM {t}
+                 WHERE vt <= clock_timestamp()
+                 ORDER BY msg_id
+                 LIMIT {READ_WALK}),
+             firsts AS (SELECT min(msg_id) AS msg_id FROM walk GROUP BY grp),
+             head AS (
+                SELECT q.msg_id FROM {t} q
+                 WHERE q.msg_id IN (SELECT msg_id FROM firsts)
+                   AND q.vt <= clock_timestamp()
+                   AND NOT EXISTS (SELECT 1 FROM {t} o
+                                    WHERE {o_key} = {q_key} AND o.msg_id < q.msg_id)
+                 ORDER BY q.msg_id
+                 LIMIT 1
+                 FOR UPDATE SKIP LOCKED),
+             got AS (
+                UPDATE {t} m
+                   SET vt = clock_timestamp() + make_interval(secs => $1::integer),
+                       read_ct = m.read_ct + 1,
+                       last_read_at = clock_timestamp()
+                  FROM head
+                 WHERE m.msg_id = head.msg_id
+                RETURNING m.msg_id, m.read_ct,
+                          m.read_ct - coalesce((m.headers->>'{BASE_HEADER}')::integer, 0) AS attempt,
+                          m.message, m.headers->>'{GROUP_HEADER}' AS grp)
+             SELECT true, msg_id, read_ct, attempt, message, grp FROM got
+             UNION ALL
+             SELECT false, NULL::bigint, NULL::integer, NULL::integer, NULL::jsonb, NULL::text
+              WHERE NOT EXISTS (SELECT 1 FROM got)
+                AND (SELECT count(*) FROM walk) = {READ_WALK}",
+            t = self.table(),
+            key = GROUP_KEY,
+            o_key = GROUP_KEY.replace("headers", "o.headers"),
+            q_key = GROUP_KEY.replace("headers", "q.headers"),
+        )
+    }
+
     /// [`Queue::read_sql`] prepared on `c`'s connection, for [`Queue::read_prepared`]: a worker
     /// that prepares it once saves planning it on every read.
     pub async fn prepare_read(
         &self,
         c: &impl GenericClient,
     ) -> Result<ReadStatement, tokio_postgres::Error> {
-        Ok(ReadStatement(c.prepare(&self.read_sql()).await?))
+        Ok(ReadStatement {
+            first: c.prepare(&self.read_sql()).await?,
+            walk: c.prepare(&self.walk_sql()).await?,
+        })
     }
 
     /// [`Queue::read`] with the statement [`Queue::prepare_read`] prepared on the same
@@ -284,17 +335,28 @@ impl Queue {
         read: &ReadStatement,
         vt_secs: i32,
     ) -> Result<Option<Message>, tokio_postgres::Error> {
-        let row = c.query_opt(&read.0, &[&vt_secs]).await?;
-        self.finish_read(c, row, vt_secs).await
+        let row = c.query_opt(&read.first, &[&vt_secs]).await?;
+        self.finish_read(c, row, vt_secs, Some(&read.walk)).await
     }
 
-    /// The first read's row: the message, or pgmq's read when the walk left messages unseen.
+    /// The first read's row: the message; or, when its walk left messages unseen,
+    /// [`Queue::walk_sql`]'s (prepared as `walk`, if given); or, when that saw
+    /// [`READ_WALK`] messages and no head, pgmq's read.
     async fn finish_read(
         &self,
         c: &impl GenericClient,
         row: Option<tokio_postgres::Row>,
         vt_secs: i32,
+        walk: Option<&tokio_postgres::Statement>,
     ) -> Result<Option<Message>, tokio_postgres::Error> {
+        let row = match row {
+            None => return Ok(None),
+            Some(r) if r.get::<_, bool>(0) => Some(r),
+            Some(_) => match walk {
+                Some(w) => c.query_opt(w, &[&vt_secs]).await?,
+                None => c.query_opt(&self.walk_sql(), &[&vt_secs]).await?,
+            },
+        };
         let row = match row {
             None => return Ok(None),
             Some(r) if r.get::<_, bool>(0) => Some(r),
@@ -373,15 +435,17 @@ impl Queue {
     /// ```
     ///
     /// When no head lies within [`READ_WALK`] ids of the oldest visible message and visible
-    /// messages lie past that (a long backlog behind a parked or running head, say), the read
-    /// is then pgmq's `read_grouped_head`, which costs what grouping the whole queue costs.
+    /// messages lie past that, the read probes each group's first among the [`READ_WALK`]
+    /// oldest visible messages ([`Queue::walk_sql`]); when none of those is a head either (a
+    /// long backlog behind a parked or running head, say), the read is pgmq's
+    /// `read_grouped_head`, which costs what grouping the whole queue costs.
     pub async fn read(
         &self,
         c: &impl GenericClient,
         vt_secs: i32,
     ) -> Result<Option<Message>, tokio_postgres::Error> {
         let row = c.query_opt(&self.read_sql(), &[&vt_secs]).await?;
-        self.finish_read(c, row, vt_secs).await
+        self.finish_read(c, row, vt_secs, None).await
     }
 
     /// Delete a finished message, if `m`'s lease still holds; the next message of its group is

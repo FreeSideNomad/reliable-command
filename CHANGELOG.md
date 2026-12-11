@@ -10,7 +10,10 @@ fell from about 2,800/s to about 1,900/s.
 
 - The read walks the primary key from the oldest visible message, at most `READ_WALK` ids,
   and stops at the first message that is the oldest of its group. When none lies within
-  that and visible messages lie past it, the read is pgmq's `read_grouped_head`, as before.
+  that and visible messages lie past it (a parked or retrying head with messages behind it,
+  their ids spread by the messages finished since), the read probes each group's first among
+  the `READ_WALK` oldest visible messages, as 0.2.0 did; only when that finds none is it
+  pgmq's `read_grouped_head`.
 - `Queue::prepare_read` and `Queue::read_prepared`: the read prepared once per connection.
   `worker::run` uses them; `worker::run_once_with` is `run_once` with a prepared read.
 

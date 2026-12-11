@@ -16,6 +16,8 @@ fell from about 2,800/s to about 1,900/s.
   pgmq's `read_grouped_head`.
 - `Queue::prepare_read` and `Queue::read_prepared`: the read prepared once per connection.
   `worker::run` uses them; `worker::run_once_with` is `run_once` with a prepared read.
+  A caller that loops on `Queue::read` itself should prepare the read instead: while a
+  group is parked, an unprepared read plans two statements per call.
 
 ## 0.2.0
 

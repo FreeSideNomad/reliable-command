@@ -64,6 +64,24 @@ async fn finished_messages_are_deleted_and_each_group_runs_in_order() {
 }
 
 #[tokio::test]
+async fn run_once_with_a_prepared_read_runs_each_group_in_order() {
+    let (_pg, mut c, q) = support::ready().await;
+    let h = Script::default();
+    for (n, group) in [(1, "a"), (2, "b"), (3, "a"), (4, "b")] {
+        q.send(&c, &json!({ "n": n }), group).await.unwrap();
+    }
+    let read = q.prepare_read(&c).await.unwrap();
+    while worker::run_once_with(&mut c, &q, &h, &support::cfg(), &read)
+        .await
+        .unwrap()
+    {}
+    let done = support::done(&c).await;
+    let pos = |n| done.iter().position(|x| *x == n).unwrap();
+    assert!(pos(1) < pos(3) && pos(2) < pos(4), "{done:?}");
+    assert_eq!(support::queued(&c).await, 0);
+}
+
+#[tokio::test]
 async fn a_transient_failure_waits_its_backoff_and_holds_its_group() {
     let (_pg, mut c, q) = support::ready().await;
     let h = Script::default();

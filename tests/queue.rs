@@ -190,8 +190,10 @@ async fn a_backlog_behind_a_parked_head_is_not_walked_on_every_read() {
     let other = q.send(&c, &json!({"n": 1}), "other").await.unwrap();
     c.batch_execute("ANALYZE pgmq.q_jobs").await.unwrap();
     let loops = fifo_index_loops(&mut c, &q.read_sql().replace("$1::integer", "30")).await;
-    // the walk holds one group: only its oldest message is probed
-    assert!(loops <= 1, "the read probed the backlog {loops} times");
+    assert!(
+        loops <= reliable_command::queue::READ_WALK,
+        "the read probed the backlog {loops} times"
+    );
     // past the walk's limit, the read still finds the other group's head
     let m = q.read(&c, 30).await.unwrap().unwrap();
     assert_eq!(m.msg_id, other);
@@ -209,7 +211,10 @@ async fn a_deep_queue_whose_heads_are_all_busy_reads_nothing_without_walking_it_
     }
     c.batch_execute("ANALYZE pgmq.q_jobs").await.unwrap();
     let loops = fifo_index_loops(&mut c, &q.read_sql().replace("$1::integer", "30")).await;
-    assert!(loops <= 3, "the read probed {loops} messages");
+    assert!(
+        loops <= reliable_command::queue::READ_WALK,
+        "the read probed {loops} messages"
+    );
     assert!(q.read(&c, 30).await.unwrap().is_none());
 }
 
@@ -339,4 +344,72 @@ async fn ensure_at_once_on_a_queue_with_an_invalid_index_succeeds_on_each_and_le
     let before = fifo_index_oid(&c).await;
     ensure_from_16_at_once(&pg, &c, "SELECT 1").await;
     assert_eq!(fifo_index_oid(&c).await, before);
+}
+
+/// The most rows any plan node that scans the queue's primary key returned, when `sql` is
+/// analysed (in a transaction that is rolled back).
+async fn pkey_rows(c: &mut tokio_postgres::Client, sql: &str) -> i64 {
+    fn walk(node: &serde_json::Value, max: &mut i64) {
+        if node["Index Name"] == "q_jobs_pkey" {
+            let rows =
+                node["Actual Rows"].as_i64().unwrap() * node["Actual Loops"].as_i64().unwrap();
+            *max = (*max).max(rows);
+        }
+        for child in node["Plans"].as_array().into_iter().flatten() {
+            walk(child, max);
+        }
+    }
+    let tx = c.transaction().await.unwrap();
+    let plan: serde_json::Value = tx
+        .query_one(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}"), &[])
+        .await
+        .unwrap()
+        .get(0);
+    tx.rollback().await.unwrap();
+    let mut max = 0;
+    walk(&plan[0]["Plan"], &mut max);
+    max
+}
+
+#[tokio::test]
+async fn a_read_with_free_heads_stops_at_the_first_one() {
+    let (_pg, mut c, q) = support::ready().await;
+    // 200 groups, 20 messages each, interleaved: every group's head is free
+    c.batch_execute(
+        "SELECT pgmq.send_batch('jobs', array_agg('{}'::jsonb), \
+                array_agg(jsonb_build_object('x-pgmq-group', 'g' || (i % 200)))) \
+         FROM generate_series(1, 4000) i; ANALYZE pgmq.q_jobs",
+    )
+    .await
+    .unwrap();
+    let sql = q.read_sql().replace("$1::integer", "30");
+    assert!(fifo_index_loops(&mut c, &sql).await <= 1);
+    let rows = pkey_rows(&mut c, &sql).await;
+    assert!(rows <= 5, "the read scanned {rows} messages for one");
+}
+
+#[tokio::test]
+async fn a_prepared_read_reads_as_read_does() {
+    let (_pg, c, q) = support::ready().await;
+    let a1 = q.send(&c, &json!({"n": 1}), "a").await.unwrap();
+    q.send(&c, &json!({"n": 2}), "a").await.unwrap();
+    let b1 = q.send(&c, &json!({"n": 3}), "b").await.unwrap();
+    let read = q.prepare_read(&c).await.unwrap();
+    assert_eq!(
+        q.read_prepared(&c, &read, 30)
+            .await
+            .unwrap()
+            .unwrap()
+            .msg_id,
+        a1
+    );
+    assert_eq!(
+        q.read_prepared(&c, &read, 30)
+            .await
+            .unwrap()
+            .unwrap()
+            .msg_id,
+        b1
+    );
+    assert!(q.read_prepared(&c, &read, 30).await.unwrap().is_none());
 }

@@ -1,5 +1,5 @@
 //! Workers: read one message at a time, run it through a [`Handler`], and dispose of it.
-use crate::queue::{Message, Queue};
+use crate::queue::{Message, Queue, ReadStatement};
 use crate::tsq;
 use serde_json::Value;
 use std::future::Future;
@@ -174,7 +174,31 @@ pub async fn run_once(
     h: &impl Handler,
     cfg: &Config,
 ) -> Result<bool, tokio_postgres::Error> {
-    let Some(m) = q.read(&*c, cfg.visibility_secs).await? else {
+    let m = q.read(&*c, cfg.visibility_secs).await?;
+    run_read(c, q, h, cfg, m).await
+}
+
+/// [`run_once`], reading with `read`, which [`Queue::prepare_read`] prepared on `c`: the read
+/// is not planned again on every call.
+pub async fn run_once_with(
+    c: &mut Client,
+    q: &Queue,
+    h: &impl Handler,
+    cfg: &Config,
+    read: &ReadStatement,
+) -> Result<bool, tokio_postgres::Error> {
+    let m = q.read_prepared(&*c, read, cfg.visibility_secs).await?;
+    run_read(c, q, h, cfg, m).await
+}
+
+async fn run_read(
+    c: &mut Client,
+    q: &Queue,
+    h: &impl Handler,
+    cfg: &Config,
+    m: Option<Message>,
+) -> Result<bool, tokio_postgres::Error> {
+    let Some(m) = m else {
         return Ok(false);
     };
     let disposition = if m.attempt > cfg.max_attempts {
@@ -241,8 +265,9 @@ pub async fn run(
         cfg.statement_timeout_secs
     ))
     .await?;
+    let read = q.prepare_read(&*c).await?;
     while !*stop.borrow() {
-        if !run_once(c, q, h, cfg).await? {
+        if !run_once_with(c, q, h, cfg, &read).await? {
             tokio::select! {
                 _ = tokio::time::sleep(cfg.idle) => {}
                 changed = stop.changed() => {

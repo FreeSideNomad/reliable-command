@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.1
+
+`Queue::read` stops at the first head. 0.2.0 materialised the 1,000 oldest visible messages
+on every read, even when the first was free, and the read was planned on every call: under
+32 workers in the hptp-ledger load test a read took 7.2 ms (against 4.3 ms with a read that
+stopped at the first head) and slowed the acks that wait on its row locks, so throughput
+fell from about 2,800/s to about 1,900/s.
+
+- The read walks the primary key from the oldest visible message, at most `READ_WALK` ids,
+  and stops at the first message that is the oldest of its group. When none lies within
+  that and visible messages lie past it, the read is pgmq's `read_grouped_head`, as before.
+- `Queue::prepare_read` and `Queue::read_prepared`: the read prepared once per connection.
+  `worker::run` uses them; `worker::run_once_with` is `run_once` with a prepared read.
+
 ## 0.2.0
 
 `Queue::read` no longer calls pgmq's `read_grouped_head`, which groups the whole queue table

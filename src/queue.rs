@@ -14,8 +14,9 @@ pub const BASE_HEADER: &str = "x-reliable-base";
 /// default group for a message without one. [`Queue::fifo_index`] is on this expression.
 const GROUP_KEY: &str = "(COALESCE(headers->>'x-pgmq-group', '_default_fifo_group'))";
 
-/// How many of the oldest visible messages [`Queue::read`] looks through for a group's head
-/// before it leaves the search to pgmq's `read_grouped_head`.
+/// How far [`Queue::read`] looks for a group's head: the messages whose ids are within this
+/// many of the oldest visible message's, so at most this many. Past it, the search is
+/// pgmq's `read_grouped_head`.
 pub const READ_WALK: i64 = 1000;
 
 /// A pgmq queue, by name.
@@ -42,6 +43,10 @@ impl fmt::Display for InvalidName {
 }
 
 impl std::error::Error for InvalidName {}
+
+/// [`Queue::read`]'s statement, prepared on one connection by [`Queue::prepare_read`].
+#[derive(Debug, Clone)]
+pub struct ReadStatement(tokio_postgres::Statement);
 
 /// A message read from a queue. Its `read_ct` is the lease: the writes that follow a read
 /// ([`Queue::delete`], [`Queue::hide`], [`crate::tsq::put`]) apply only while the message's
@@ -213,24 +218,24 @@ impl Queue {
 
     /// The SQL [`Queue::read`] runs first (`$1` is the seconds to hide the message for), for a
     /// DBA's `EXPLAIN`. It takes the oldest visible message that is the oldest of its group,
-    /// as pgmq's `read_grouped_head` does, but through the primary key and
-    /// [`Queue::fifo_index`] instead of grouping the whole table: among the [`READ_WALK`]
-    /// oldest visible messages, it probes only each group's first.
+    /// as pgmq's `read_grouped_head` does, but walking the primary key from the oldest visible
+    /// message and stopping at the first head, each checked through [`Queue::fifo_index`],
+    /// instead of grouping the whole table. The walk goes at most [`READ_WALK`] ids.
     ///
-    /// It returns the message read, with `true` first; or, when it read none but did not see
-    /// every visible message, one row whose first column is `false` (pgmq's read may still
-    /// find a head further on); or no row when there is nothing to read.
+    /// It returns the message read, with `true` first; or, when it read none but visible
+    /// messages lie past the walk, one row whose first column is `false` (pgmq's read may
+    /// still find a head there); or no row when there is nothing to read.
     pub fn read_sql(&self) -> String {
         format!(
-            "WITH walk AS MATERIALIZED (
-                SELECT msg_id, {key} AS grp FROM {t}
+            "WITH lo AS MATERIALIZED (
+                SELECT msg_id FROM {t}
                  WHERE vt <= clock_timestamp()
                  ORDER BY msg_id
-                 LIMIT {READ_WALK}),
-             firsts AS (SELECT min(msg_id) AS msg_id FROM walk GROUP BY grp),
+                 LIMIT 1),
              head AS (
                 SELECT q.msg_id FROM {t} q
-                 WHERE q.msg_id IN (SELECT msg_id FROM firsts)
+                 WHERE q.msg_id >= (SELECT msg_id FROM lo)
+                   AND q.msg_id < (SELECT msg_id FROM lo) + {READ_WALK}
                    AND q.vt <= clock_timestamp()
                    AND NOT EXISTS (SELECT 1 FROM {t} o
                                     WHERE {o_key} = {q_key} AND o.msg_id < q.msg_id)
@@ -251,12 +256,68 @@ impl Queue {
              UNION ALL
              SELECT false, NULL::bigint, NULL::integer, NULL::integer, NULL::jsonb, NULL::text
               WHERE NOT EXISTS (SELECT 1 FROM got)
-                AND (SELECT count(*) FROM walk) = {READ_WALK}",
+                AND (SELECT msg_id FROM {t}
+                      WHERE msg_id >= (SELECT msg_id FROM lo) + {READ_WALK}
+                        AND vt <= clock_timestamp()
+                      ORDER BY msg_id
+                      LIMIT 1) IS NOT NULL",
             t = self.table(),
-            key = GROUP_KEY,
             o_key = GROUP_KEY.replace("headers", "o.headers"),
             q_key = GROUP_KEY.replace("headers", "q.headers"),
         )
+    }
+
+    /// [`Queue::read_sql`] prepared on `c`'s connection, for [`Queue::read_prepared`]: a worker
+    /// that prepares it once saves planning it on every read.
+    pub async fn prepare_read(
+        &self,
+        c: &impl GenericClient,
+    ) -> Result<ReadStatement, tokio_postgres::Error> {
+        Ok(ReadStatement(c.prepare(&self.read_sql()).await?))
+    }
+
+    /// [`Queue::read`] with the statement [`Queue::prepare_read`] prepared on the same
+    /// connection.
+    pub async fn read_prepared(
+        &self,
+        c: &impl GenericClient,
+        read: &ReadStatement,
+        vt_secs: i32,
+    ) -> Result<Option<Message>, tokio_postgres::Error> {
+        let row = c.query_opt(&read.0, &[&vt_secs]).await?;
+        self.finish_read(c, row, vt_secs).await
+    }
+
+    /// The first read's row: the message, or pgmq's read when the walk left messages unseen.
+    async fn finish_read(
+        &self,
+        c: &impl GenericClient,
+        row: Option<tokio_postgres::Row>,
+        vt_secs: i32,
+    ) -> Result<Option<Message>, tokio_postgres::Error> {
+        let row = match row {
+            None => return Ok(None),
+            Some(r) if r.get::<_, bool>(0) => Some(r),
+            Some(_) => {
+                c.query_opt(
+                    &format!(
+                        "SELECT true, msg_id, read_ct,
+                                read_ct - coalesce((headers->>'{BASE_HEADER}')::integer, 0),
+                                message, headers->>'{GROUP_HEADER}'
+                           FROM pgmq.read_grouped_head($1::text, $2::integer, 1)"
+                    ),
+                    &[&self.name, &vt_secs],
+                )
+                .await?
+            }
+        };
+        Ok(row.map(|r| Message {
+            msg_id: r.get(1),
+            read_ct: r.get(2),
+            attempt: r.get(3),
+            body: r.get(4),
+            fifo_group: r.get(5),
+        }))
     }
 
     /// Queue `body` at the end of `fifo_group`. Returns the message id.
@@ -311,37 +372,16 @@ impl Queue {
     /// # Ok(()) }
     /// ```
     ///
-    /// When none of the [`READ_WALK`] oldest visible messages is a head and there are more
-    /// visible messages than that (a long backlog behind a parked or running head, say), the
-    /// read is then pgmq's `read_grouped_head`, which costs what grouping the whole queue costs.
+    /// When no head lies within [`READ_WALK`] ids of the oldest visible message and visible
+    /// messages lie past that (a long backlog behind a parked or running head, say), the read
+    /// is then pgmq's `read_grouped_head`, which costs what grouping the whole queue costs.
     pub async fn read(
         &self,
         c: &impl GenericClient,
         vt_secs: i32,
     ) -> Result<Option<Message>, tokio_postgres::Error> {
-        let row = match c.query_opt(&self.read_sql(), &[&vt_secs]).await? {
-            None => return Ok(None),
-            Some(r) if r.get::<_, bool>(0) => Some(r),
-            Some(_) => {
-                c.query_opt(
-                    &format!(
-                        "SELECT true, msg_id, read_ct,
-                                read_ct - coalesce((headers->>'{BASE_HEADER}')::integer, 0),
-                                message, headers->>'{GROUP_HEADER}'
-                           FROM pgmq.read_grouped_head($1::text, $2::integer, 1)"
-                    ),
-                    &[&self.name, &vt_secs],
-                )
-                .await?
-            }
-        };
-        Ok(row.map(|r| Message {
-            msg_id: r.get(1),
-            read_ct: r.get(2),
-            attempt: r.get(3),
-            body: r.get(4),
-            fifo_group: r.get(5),
-        }))
+        let row = c.query_opt(&self.read_sql(), &[&vt_secs]).await?;
+        self.finish_read(c, row, vt_secs).await
     }
 
     /// Delete a finished message, if `m`'s lease still holds; the next message of its group is
